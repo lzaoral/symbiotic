@@ -1,0 +1,147 @@
+---
+name: Linux CI
+on: [push, pull_request]
+
+jobs:
+  build64:
+    name: Ubuntu 64-bit
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux with GCC
+          - {os: ubuntu-18.04, llvm: '3.9', compiler: gcc}
+          - {os: ubuntu-18.04, llvm: '4.0', compiler: gcc}
+          - {os: ubuntu-18.04, llvm: '5.0', compiler: gcc}
+          - {os: ubuntu-18.04, llvm: '6.0', compiler: gcc}
+          - {os: ubuntu-18.04, llvm: 7, compiler: gcc}
+          - {os: ubuntu-18.04, llvm: 8, compiler: gcc}
+          - {os: ubuntu-18.04, llvm: 9, compiler: gcc}
+          - {os: ubuntu-20.04, llvm: 10, compiler: gcc}
+          - {os: ubuntu-20.04, llvm: 11, compiler: gcc}
+          - {os: ubuntu-20.04, llvm: 12, compiler: gcc}
+          - {os: ubuntu-20.04, llvm: 13, compiler: gcc}
+          - {os: ubuntu-20.04, llvm: 13, compiler: gcc, type: Debug}
+
+          # Linux with Clang
+          - {os: ubuntu-18.04, llvm: '3.9', compiler: clang}
+          - {os: ubuntu-18.04, llvm: '4.0', compiler: clang}
+          - {os: ubuntu-18.04, llvm: '5.0', compiler: clang}
+          - {os: ubuntu-18.04, llvm: '6.0', compiler: clang}
+          - {os: ubuntu-18.04, llvm: 7, compiler: clang}
+          - {os: ubuntu-18.04, llvm: 8, compiler: clang}
+          - {os: ubuntu-18.04, llvm: 9, compiler: clang}
+          - {os: ubuntu-20.04, llvm: 10, compiler: clang}
+          - {os: ubuntu-20.04, llvm: 11, compiler: clang}
+          - {os: ubuntu-20.04, llvm: 12, compiler: clang}
+          - {os: ubuntu-20.04, llvm: 13, compiler: clang, type: Debug}
+          - {os: ubuntu-20.04, llvm: 13, compiler: clang, type: Debug}
+
+    runs-on: ${{matrix.os}}
+    steps:
+      - name: Checkout Symbiotic and submodules
+        uses: actions/checkout@v2
+        with:
+          submodules: true
+
+      - name: '[Focal + LLVM 13] Add repositories'
+        if: matrix.os == 'ubuntu-20.04' && matrix.llvm == 13
+        run: |
+          wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key | sudo apt-key add -
+          sudo apt-add-repository "deb http://apt.llvm.org/focal/ llvm-toolchain-focal-13 main"
+
+      - name: Install dependencies
+        run: |
+          sudo apt update
+          sudo apt install ccache cmake clang-${{matrix.llvm}} \
+                           llvm-${{matrix.llvm}}-dev libc6-dev-i386 \
+                           libz3-dev
+
+      - name: Set environment
+        id: env
+        run: |
+          # Set buildtype
+          if [[ "${{matrix.type}}" != "" ]]; then
+            echo "BUILD_TYPE=${{matrix.type}}" >> $GITHUB_ENV
+          else
+            echo "BUILD_TYPE=RelWithDebInfo" >> $GITHUB_ENV
+          fi
+
+          # Build with sanitizers
+          CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          CXXFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          LDFLAGS="-fsanitize=address,undefined"
+
+          # Select compiler and set compiler flags
+          if [[ "${{matrix.compiler}}" = "clang" ]]; then
+            # Clang
+            CC="clang-${{matrix.llvm}}"
+            CXX="clang++-${{matrix.llvm}}"
+
+            # Use shared libasan otherwise LLVMsbt.so would be underlinked.
+            CFLAGS="-shared-libasan $CFLAGS"
+            CXXFLAGS="-shared-libasan $CXXFLAGS"
+
+            # Force coloured output
+            CFLAGS="-fcolor-diagnostics $CFLAGS"
+            CXXFLAGS="-fcolor-diagnostics $CXXFLAGS"
+          else
+            # GCC
+            CC="gcc"
+            CXX="g++"
+
+            # Force coloured output
+            CFLAGS="-fdiagnostics-color $CFLAGS"
+            CXXFLAGS="-fdiagnostics-color $CXXFLAGS"
+          fi
+
+          # Save the environment
+          echo "CC=$CC" >> $GITHUB_ENV
+          echo "CXX=$CXX" >> $GITHUB_ENV
+          echo "CFLAGS=$CFLAGS" >> $GITHUB_ENV
+          echo "CXXFLAGS=$CXXFLAGS" >> $GITHUB_ENV
+          echo "LDFLAGS=$LDFLAGS" >> $GITHUB_ENV
+
+          # Set up ccache
+          sudo /usr/sbin/update-ccache-symlinks
+          echo "/usr/lib/ccache" >> $GITHUB_PATH
+
+          # Bionic does not create symlinks to versioned clang
+          sudo ln -sfr /usr/bin/ccache /usr/lib/ccache/clang-${{matrix.llvm}}
+          sudo ln -sfr /usr/bin/ccache /usr/lib/ccache/clang++-${{matrix.llvm}}
+          echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE" >> $GITHUB_ENV
+          echo "CCACHE_COMPRESS=true" >> $GITHUB_ENV
+          echo "CCACHE_COMPRESSLEVEL=6" >> $GITHUB_ENV
+          echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache" >> $GITHUB_ENV
+          echo "CCACHE_MAXSIZE=400M" >> $GITHUB_ENV
+          echo "::set-output name=timestamp::$(date -u -Iseconds)"
+
+      - name: Set up ccache
+        uses: actions/cache@v2
+        with:
+          path: .ccache
+          key: ${{matrix.os}}-${{matrix.llvm}}-${{matrix.compiler}}-${{matrix.type}}-${{steps.env.outputs.timestamp}}
+          restore-keys: ${{matrix.os}}-${{matrix.llvm}}-${{matrix.compiler}}-${{matrix.type}}
+
+      - name: Build Symbiotic
+        run: |
+          ./system-build.sh -j$(nproc) \
+                            build-type=${BUILD_TYPE} \
+                            llvm-config=$(which llvm-config-${{matrix.llvm}})
+
+      - name: Run tests
+        run: |
+          if [ "${{matrix.compiler}}" = "clang" ]; then
+            # * libclang_rt.asan-x86_64.so must be loaded as the first library
+            # * other compiler_rt libraries are not in /usr/lib
+            # See https://systemd.io/TESTING_WITH_SANITIZERS for details.
+            export LD_PRELOAD="$(find /usr/lib*/llvm-${{matrix.llvm}}/ -type f \
+                                      -name libclang_rt.asan-x86_64.so \
+                                      | head -n 1)"
+            export LD_LIBRARY_PATH="$(dirname $LD_PRELOAD)"
+          fi
+
+          make -C tests
+
+      - name: ccache statistics
+        run: ccache -s
